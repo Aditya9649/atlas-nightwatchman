@@ -1,9 +1,16 @@
 ﻿
+import { createInterface } from "node:readline/promises";
+import { stdin, stdout } from "node:process";
+
 import { scoutRepository } from "./agents/scout";
 import type { ScoutReport } from "./agents/scout";
 
 import { createPlan } from "./agents/planner";
 import type { PlannerTask } from "./agents/planner";
+
+import { runDeveloper } from "./agents/developer";
+import { validateTask } from "./security/task-validator";
+import { createApprovalRecord } from "./security/approval";
 
 import { runOmegaReview } from "./omega/omega-reviewer";
 import { logEvent } from "./storage/run-logger";
@@ -14,6 +21,12 @@ import {
 } from "./storage/checkpoint";
 
 import type { Checkpoint } from "./storage/checkpoint";
+
+interface SavedDeveloperResult {
+  taskId: string;
+  status: string;
+  [key: string]: unknown;
+}
 
 async function main() {
   const args = process.argv.slice(2);
@@ -65,12 +78,8 @@ async function main() {
     target = args[0] || "";
 
     if (!target) {
-      console.error(
-        "Usage: npm run scout -- <repository-path>"
-      );
-      console.error(
-        "Resume: npm run scout -- --resume <run-id>"
-      );
+      console.error("Usage: npm run scout -- <repository-path>");
+      console.error("Resume: npm run scout -- --resume <run-id>");
       process.exit(1);
     }
 
@@ -111,16 +120,53 @@ async function main() {
     saveCheckpoint(checkpoint);
   }
 
+  function getSavedDeveloperResults(): SavedDeveloperResult[] {
+    const saved = checkpoint.data.developerResults;
+
+    if (!Array.isArray(saved)) {
+      return [];
+    }
+
+    return saved.filter(
+      (item): item is SavedDeveloperResult =>
+        typeof item === "object" &&
+        item !== null &&
+        typeof item.taskId === "string" &&
+        typeof item.status === "string"
+    );
+  }
+
+  // Save a task result and any related checkpoint changes
+  // together in one checkpoint write.
+  function saveDeveloperResult(
+    result: SavedDeveloperResult,
+    additionalData: Record<string, unknown> = {}
+  ) {
+    const previous = getSavedDeveloperResults();
+
+    const updated = [
+      ...previous.filter(
+        item => item.taskId !== result.taskId
+      ),
+      result
+    ];
+
+    updateCheckpoint("DEVELOPER_PROGRESS", {
+      developerResults: updated,
+      ...additionalData
+    });
+  }
+
   try {
     if (!isResume) {
       updateCheckpoint("RUN_STARTED", { target });
     }
 
+    // STEP 1: SCOUT
     let report: ScoutReport;
 
     if (hasCompleted("SCOUT_COMPLETED")) {
       console.log("Skipping Scout: using saved report.");
-
       report = checkpoint.data.scoutReport as ScoutReport;
     } else {
       console.log("Running Scout...");
@@ -137,11 +183,11 @@ async function main() {
       });
     }
 
+    // STEP 2: PLANNER
     let tasks: PlannerTask[];
 
     if (hasCompleted("PLAN_CREATED")) {
       console.log("Skipping Planner: using saved tasks.");
-
       tasks = checkpoint.data.plannerTasks as PlannerTask[];
     } else {
       console.log("Running Planner...");
@@ -156,12 +202,8 @@ async function main() {
         plannerTasks: tasks
       });
 
-      // Controlled crash simulation for recovery testing.
       if (process.env.NIGHTWATCH_CRASH_AFTER_PLAN === "1") {
-        console.error(
-          "SIMULATED CRASH AFTER PLAN_CREATED"
-        );
-
+        console.error("SIMULATED CRASH AFTER PLAN_CREATED");
         process.exit(99);
       }
     }
@@ -172,21 +214,16 @@ async function main() {
     console.log("\n===== PLANNER TASKS =====");
     console.log(JSON.stringify(tasks, null, 2));
 
+    // STEP 3: OMEGA REVIEWER
     let review: string;
 
     if (hasCompleted("REVIEW_COMPLETED")) {
-      console.log(
-        "Skipping Omega Reviewer: using saved review."
-      );
-
+      console.log("Skipping Omega Reviewer: using saved review.");
       review = String(checkpoint.data.review);
     } else {
       console.log("\n===== OMEGA AI REVIEW =====");
 
-      const reviewResult = await runOmegaReview(
-        report,
-        tasks
-      );
+      const reviewResult = await runOmegaReview(report, tasks);
 
       review = typeof reviewResult === "string"
         ? reviewResult
@@ -200,13 +237,189 @@ async function main() {
     console.log("\n===== REVIEW RESULT =====");
     console.log(review);
 
-    logEvent(runId, "RUN_COMPLETED");
+    // STEP 4: DEVELOPER
+    if (hasCompleted("DEVELOPER_COMPLETED")) {
+      console.log("\nSkipping Developer: using saved results.");
+
+      console.log(
+        JSON.stringify(
+          checkpoint.data.developerResults,
+          null,
+          2
+        )
+      );
+
+    } else {
+      const interruptedTask =
+        checkpoint.data.developerTaskInProgress;
+
+      if (
+        typeof interruptedTask === "string" &&
+        interruptedTask.length > 0
+      ) {
+        throw new Error(
+          `Developer task ${interruptedTask} was interrupted. ` +
+          "Inspect the repository manually before resuming."
+        );
+      }
+
+      console.log("\n===== DEVELOPER AGENT =====");
+
+      const terminal = createInterface({
+        input: stdin,
+        output: stdout
+      });
+
+      try {
+        for (const task of tasks) {
+          const previousResult = getSavedDeveloperResults().find(
+            item => item.taskId === task.id
+          );
+
+          if (
+            previousResult &&
+            [
+              "completed",
+              "rejected_by_policy",
+              "not_approved"
+            ].includes(previousResult.status)
+          ) {
+            console.log(
+              `Skipping ${task.id}: previously recorded as ${previousResult.status}.`
+            );
+            continue;
+          }
+
+          console.log("\n--------------------------------");
+          console.log("Task:", task.id);
+          console.log("Title:", task.title);
+          console.log("Reason:", task.reason);
+          console.log("Priority:", task.priority);
+
+          const validation = validateTask(task);
+
+          if (!validation.allowed) {
+            console.log("POLICY REJECTED:", validation.reason);
+
+            logEvent(runId, "TASK_REJECTED_POLICY", {
+              taskId: task.id,
+              reason: validation.reason
+            });
+
+            saveDeveloperResult({
+              taskId: task.id,
+              status: "rejected_by_policy",
+              reason: validation.reason
+            });
+
+            continue;
+          }
+
+          const answer = await terminal.question(
+            "\nApprove this task for Tirion? (y/n): "
+          );
+
+          const approved =
+            answer.trim().toLowerCase() === "y";
+
+          const approval = createApprovalRecord(
+            task,
+            approved,
+            approved ? "human-operator" : null
+          );
+
+          if (!approved) {
+            console.log(
+              "Task not approved. Tirion will not execute it."
+            );
+
+            logEvent(runId, "TASK_NOT_APPROVED", {
+              taskId: task.id
+            });
+
+            saveDeveloperResult({
+              taskId: task.id,
+              status: "not_approved"
+            });
+
+            continue;
+          }
+
+          logEvent(runId, "DEVELOPER_TASK_STARTED", {
+            taskId: task.id
+          });
+
+          updateCheckpoint("DEVELOPER_TASK_STARTED", {
+            developerTaskInProgress: task.id
+          });
+
+          console.log("\nApproval recorded. Starting Tirion...");
+
+          const result = await runDeveloper(
+            task,
+            target,
+            approval
+          );
+
+          if (!result.success) {
+            logEvent(runId, "DEVELOPER_TASK_FAILED", {
+              taskId: task.id,
+              verification: result.verification,
+              exitCode: result.tirionResult.exitCode
+            });
+
+            throw new Error(
+              `Developer could not verify successful completion of ${task.id}.`
+            );
+          }
+
+          logEvent(runId, "DEVELOPER_TASK_COMPLETED", {
+            taskId: task.id,
+            verification: result.verification
+          });
+
+          // Atomically save the completed result and clear
+          // the in-progress marker in the same checkpoint.
+          saveDeveloperResult(
+            {
+              taskId: task.id,
+              status: "completed",
+              verification: result.verification
+            },
+            {
+              developerTaskInProgress: null
+            }
+          );
+
+          console.log("Developer task verified successfully.");
+        }
+
+      } finally {
+        terminal.close();
+      }
+
+      logEvent(runId, "DEVELOPER_COMPLETED", {
+        taskCount: tasks.length,
+        resultCount: getSavedDeveloperResults().length
+      });
+
+      updateCheckpoint("DEVELOPER_COMPLETED", {
+        developerTaskInProgress: null
+      });
+    }
+
+    // STEP 5: COMPLETE RUN
+    logEvent(runId, "RUN_COMPLETED", {
+      completedSteps: checkpoint.completedSteps
+    });
 
     updateCheckpoint("RUN_COMPLETED");
 
-    console.log("\nRun completed successfully.");
-    console.log("Checkpoint saved.");
+    console.log("\n===== NIGHTWATCH RESULT =====");
+    console.log("Run completed.");
     console.log("Run ID:", runId);
+    console.log("Checkpoint saved.");
+    console.log("Run log saved.");
 
   } catch (error) {
     logEvent(runId, "RUN_FAILED", {
@@ -215,8 +428,8 @@ async function main() {
         : String(error)
     });
 
-    console.error("NightWatch failed:", error);
-    process.exit(1);
+    console.error("\nNightWatch failed:", error);
+    process.exitCode = 1;
   }
 }
 

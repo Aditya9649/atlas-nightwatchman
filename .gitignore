@@ -27,3 +27,8 @@ tirion-config-schema.json
 *.log
 .DS_Store
 Thumbs.db
+# Local integration test repositories (never publish)
+developer-test-repo/
+developer-test-repo-2/
+developer-test-repo-3/
+developer-test-repo-4/
