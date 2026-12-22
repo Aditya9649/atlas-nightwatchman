@@ -433,4 +433,7 @@ async function main() {
   }
 }
 
-main();
+main().catch((error: unknown) => {
+  console.error("Fatal NightWatch error:", error);
+  process.exitCode = 1;
+});
