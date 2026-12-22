@@ -5,7 +5,8 @@
   "main": "index.js",
   "scripts": {
     "test": "vitest run",
-    "scout": "tsx src/index.ts"
+    "scout": "tsx src/index.ts",
+    "watch": "tsx src/watch.ts"
   },
   "keywords": [],
   "author": "",
