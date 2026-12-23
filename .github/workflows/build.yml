@@ -33,7 +33,7 @@ jobs:
         run: npx tsc --noEmit
 
       - name: Cache SonarQube packages
-        uses: actions/cache@0057852afaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.sonar/cache
           key: ${{ runner.os }}-sonar
@@ -43,3 +43,4 @@ jobs:
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
